@@ -17,26 +17,26 @@
 */
 typedef struct _job_t {
   int job_number;
-  int arrival_time;   // original arrival time, used for tie-breaking
-  int running_time;   // original total burst length
-  int remaining_time; 
+  int arrival_time;   // when the job originally showed up, mainly for tie breaks
+  int running_time;   // full burst time from the input
+  int remaining_time; // how much time is still left for this job
   int priority;
-  int first_run_time;  // wall-clock time of first CPU execution (-1 until then)
-  int core_start_time; // time this job was most recently placed on its core
+  int first_run_time;  // first actual CPU time for response time, stays -1 until then
+  int core_start_time; // when this job was most recently placed onto a core
   int finish_time;
-  int core_id; // core job is running on, -1 if queued
-  int rr_seq;  // sequence number used for RR ordering
+  int core_id; // which core it is on right now, -1 means waiting in queue
+  int rr_seq;  // used to preserve RR ordering when jobs get re-added
 } job_t;
 
 /* ---------- scheduler globals ---------- */
 
 static scheme_t g_scheme;
 static int g_num_cores;
-static job_t **g_cores; /* g_cores[i] = job on core i, NULL if idle */
+static job_t **g_cores; /* g_cores[i] holds the job on core i, NULL means idle */
 static priqueue_t g_queue;
-static int g_rr_seq; /* monotonically increasing RR counter */
+static int g_rr_seq; /* always increasing counter for RR ordering */
 
-// stats
+// running totals for final averages
 static int g_num_jobs;
 static float g_total_waiting_time;
 static float g_total_turnaround_time;
@@ -65,7 +65,7 @@ static int cmp_pri(const void *a, const void *b) {
   return ja->arrival_time - jb->arrival_time;
 }
 
-// RR uses a dedicated sequence number so re-queued jobs always go to the back
+// RR does not care about priority or burst length, just queue order
 static int cmp_rr(const void *a, const void *b) {
   const job_t *ja = (const job_t *)a;
   const job_t *jb = (const job_t *)b;
@@ -91,14 +91,14 @@ static int (*get_comparer(void))(const void *, const void *) {
 
 /* ----- Helper Functions ----- */
 
-// Find the lowest-id idle core. Returns -1 if all cores are busy.
+// grab the first open core with the smallest id
 static int find_idle_core(void) {
   for (int i = 0; i < g_num_cores; i++)
     if (g_cores[i] == NULL) return i;
   return -1;
 }
 
-// preemptive: find the core running the job with worst priority challenger can beat. Returns -1 if none found
+// for PSJF/PPRI, find which running job is the "worst" one that the new job can replace
 static int find_preempt_core(job_t *challenger) {
   int worst_core = -1;
   job_t *worst_job_real = NULL;
@@ -109,7 +109,7 @@ static int find_preempt_core(job_t *challenger) {
     job_t *running = g_cores[i];
     if (running == NULL) continue;
 
-    // Build a shadow with effective remaining time
+    // shadow copy so we can compare using up-to-date remaining time
     job_t shadow = *running;
     shadow.remaining_time = running->remaining_time - (challenger->arrival_time - running->core_start_time);
 
@@ -120,13 +120,13 @@ static int find_preempt_core(job_t *challenger) {
     }
   }
 
-  // Only preempt if the challenger actually beats the worst running job */
+  // only preempt if the arriving job is actually better than that running job
   if (worst_job_real != NULL && cmp(challenger, &worst_shadow) < 0) { return worst_core; }
 
   return -1;
 }
 
-// Place `job` onto `core_id`. Records core_start_time and sets first_run_time on first placement.
+// put a job onto a specific core and record when that placement happened
 static void place_on_core(job_t *job, int core_id, int time) {
   job->core_id = core_id;
   job->core_start_time = time;
@@ -135,10 +135,10 @@ static void place_on_core(job_t *job, int core_id, int time) {
 }
 
 /*
- * Preempt the job currently on `core_id` at `time`.
- * Updates remaining_time, resets core fields, and re-queues the job.
- * If the job ran 0 cycles (placed and preempted in the same time unit),
- * we undo first_run_time so response time isn't counted prematurely.
+ * Kicks the current job off a core at the given time.
+ * Recomputes remaining time, clears its core info, and tosses it back in the queue.
+ * If it got placed and removed in the exact same time unit, undo first_run_time
+ * since it never actually got a CPU cycle.
  */
 static void preempt_core(int core_id, int time) {
   job_t *victim = g_cores[core_id];
@@ -147,7 +147,7 @@ static void preempt_core(int core_id, int time) {
   int ran = time - victim->core_start_time;
   victim->remaining_time -= ran;
 
-  // Job was placed and immediately preempted before any CPU cycle ran
+  // scheduled but never really executed
   if (ran == 0 && victim->first_run_time == time) victim->first_run_time = -1;
 
   victim->core_id = -1;
@@ -221,14 +221,14 @@ int scheduler_new_job(int job_number, int time, int running_time, int priority) 
 
   g_num_jobs++;
 
-  // check if idle core available 
+  // easiest case: just place it on an idle core
   int idle = find_idle_core();
   if (idle != -1) {
     place_on_core(job, idle, time);
     return idle;
   }
 
-  // checks for preemptive: can we evict something?
+  // for preemptive schemes, see if this new job deserves to bump someone off
   if (g_scheme == PSJF || g_scheme == PPRI) {
     int victim_core = find_preempt_core(job);
     if (victim_core != -1) {
@@ -238,7 +238,7 @@ int scheduler_new_job(int job_number, int time, int running_time, int priority) 
     }
   }
 
-  // add to queue
+  // otherwise it just waits in the queue
   priqueue_offer(&g_queue, job);
   return -1;
 }
@@ -273,7 +273,7 @@ int scheduler_job_finished(int core_id, int job_number, int time) {
 
   free(finished);
 
-  // get next job from queue
+  // pull the next waiting job, if there is one
   job_t *next = (job_t *)priqueue_poll(&g_queue);
   if (next == NULL) return -1;
 
@@ -297,16 +297,16 @@ int scheduler_job_finished(int core_id, int job_number, int time) {
 int scheduler_quantum_expired(int core_id, int time) {
   job_t *current = g_cores[core_id];
 
-  // Update remaining time for this quantum slice
+  // subtract off the amount of time it just used in this slice
   current->remaining_time -= (time - current->core_start_time);
 
-  // sort it to back of RR queue  
+  // move it out of the core and tag it with a new RR position
   current->rr_seq = g_rr_seq++;
   current->core_id = -1;
   current->core_start_time = -1;
   g_cores[core_id] = NULL;
 
-  // keep running the same job if nothing else queued
+  // if nobody else is waiting, let the same job keep going
   if (priqueue_size(&g_queue) == 0) {
     place_on_core(current, core_id, time);
     return current->job_number;
@@ -366,7 +366,7 @@ float scheduler_average_response_time() {
 */
 void scheduler_clean_up() {
 
-  // clean up cores
+  // free anything still sitting on a core
   for (int i = 0; i < g_num_cores; i++) {
     if (g_cores[i] != NULL) {
       free(g_cores[i]);
@@ -376,7 +376,7 @@ void scheduler_clean_up() {
   free(g_cores);
   g_cores = NULL;
 
-  // empty queue
+  // free anything still left waiting in the queue
   job_t *job;
   while ((job = (job_t *)priqueue_poll(&g_queue)) != NULL) free(job);
 
